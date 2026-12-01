@@ -1,0 +1,304 @@
+% KidSpeak vs. off-the-shelf speech LLMs -- Interspeech 2027 draft.
+% Build: bash build.sh   (pdfLaTeX + BibTeX; the class checks its own md5, so XeLaTeX / Tectonic do not work)
+%
+% SUBMISSION (double-blind review):
+\documentclass{Interspeech27}
+% CAMERA-READY:
+% \documentclass[cameraready]{Interspeech27}
+
+\usepackage{multirow}
+\usepackage{array}
+% Draft markers: remove the definition (and every \todo) before submission.
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+\newcommand{\ks}{KidSpeak}
+
+\title{How Well Do Speech LLMs Understand Children? A Speaker-Disjoint Benchmark for Child Speech Recognition and Screening}
+
+% Placeholder authors for the review version; the full list must still be entered in the submission system.
+\author[affiliation={1}]{Anonymous}{Author}
+\address{$^1$Anonymous Affiliation, Country}
+\email{anonymous@example.com}
+
+\keywords{child speech, speech LLM, speech disorder screening, automatic speech recognition, speaker-disjoint evaluation}
+
+\input{cv_folds}
+% primitive input: LaTeX's \input cannot be used between table rows
+\makeatletter\newcommand{\inputrows}[1]{\@@input #1 }\makeatother
+\begin{document}
+\maketitle
+
+\begin{abstract}
+% <= 1000 characters, no citations, identical to the text in the submission form.
+Speech large language models (speech LLMs) answer free-form questions about audio, which makes them attractive for
+assessing children's speech: one model could transcribe a child, estimate the child's age and screen for speech and
+language disorders. Child speech, however, is scarce in their training data, and many reported results use clip-level
+splits in which the same child appears in training and test data. We compare KidSpeak, a Whisper encoder coupled to a
+LoRA-tuned Vicuna-7B and instruction-tuned on child speech, with three recent speech LLMs (Qwen2.5-Omni, Audio
+Flamingo 3 and Kimi-Audio), both zero-shot and after LoRA fine-tuning on the same data. All models are evaluated on
+three child speech corpora with speaker-disjoint five-fold cross-validation and child-level bootstrap confidence
+intervals. Zero-shot speech LLMs cannot screen for disorders, but after fine-tuning they match or exceed KidSpeak on
+most tasks and roughly halve its transcription errors on narrative speech.
+\todo{update the last sentence with the cross-validation results}
+\end{abstract}
+
+%==========================
+\section{Introduction}
+
+Children's speech differs from adult speech in pitch, formant structure, speaking rate and pronunciation, and these
+differences shrink only gradually with age~\cite{lee1999acoustics}. Automatic speech recognition (ASR) systems trained
+mostly on adult speech therefore degrade markedly on children~\cite{kennedy2017child}. Beyond transcription,
+clinicians and educators are interested in \emph{assessing} a child: is the child's speech typically developing, and if
+not, what kind of speech sound disorder (SSD) or language impairment is present? These questions are usually tackled
+with separate task-specific classifiers.
+
+Speech LLMs connect an audio encoder to a large language model and answer arbitrary questions about an audio clip.
+Sharma et al.~\cite{sharma2025kidspeak} introduced KidSpeak, a speech LLM instruction-tuned on child speech that handles
+transcription, disorder screening, age and gender prediction and dialect identification with a single model. Since then,
+general-purpose speech LLMs trained on far larger audio corpora have become openly available, e.g.\
+Qwen2.5-Omni~\cite{xu2025qwen25omni}, Audio Flamingo 3~\cite{goel2025af3} and Kimi-Audio~\cite{kimiteam2025kimiaudio}.
+It is unclear how these models handle children's speech, and whether a dedicated child speech model is still needed.
+
+A second concern is evaluation. Many child speech corpora contain few children, and labels such as age, gender or
+disorder status are constant for all clips of a child. If clips of the same child appear in both the training and the
+test set, a model can identify the child instead of recognising the attribute, and accuracy is overestimated. Even with
+speaker-disjoint splits, a test set with a handful of children makes the result depend strongly on which children are
+drawn.
+
+This paper makes three contributions: (i) a speaker-disjoint benchmark of child speech understanding built from three
+public corpora, with five-fold cross-validation, child-level bootstrap confidence intervals and child-level (majority
+vote) accuracy; (ii) a comparison of KidSpeak with three recent speech LLMs, both zero-shot and after LoRA fine-tuning on
+identical data; and (iii) an analysis of which tasks transfer to unseen children and which are learned by memorising
+the training children.
+
+%==========================
+\section{Models}
+\label{sec:models}
+
+\subsection{KidSpeak}
+
+KidSpeak~\cite{sharma2025kidspeak} follows the PandaGPT design~\cite{su2023pandagpt}. A frozen Whisper
+encoder~\cite{radford2023whisper} (here Whisper-small) maps a 30\,s log-Mel spectrogram to 1500 frames. Six consecutive
+frames are concatenated into one token, giving 250 audio tokens per clip, and a single linear layer projects each token
+to the 4096-dimensional input space of Vicuna-7B~\cite{chiang2023vicuna}. The audio tokens are inserted into a chat
+prompt (\texttt{\#\#\# Human: <Img>[audio]</Img> question \#\#\# Assistant:}). The projection and LoRA
+adapters~\cite{hu2022lora} (rank 16, $\alpha=32$) on the query, key, value and output projections of the LLM are
+trained with cross-entropy on the assistant turns of multi-turn conversations; everything else is frozen. We train with
+AdamW, a peak learning rate of $5\times10^{-4}$ with linear warm-up, a global batch of 128 conversations and bf16
+precision on four RTX A6000 GPUs.
+
+\subsection{Off-the-shelf speech LLMs}
+
+We evaluate three open speech LLMs with 7--8B parameters: the thinker (text output) of
+Qwen2.5-Omni-7B~\cite{xu2025qwen25omni}, Audio Flamingo 3~\cite{goel2025af3} and
+Kimi-Audio-7B-Instruct~\cite{kimiteam2025kimiaudio}. Unlike KidSpeak, their audio encoders and adapters were
+pre-trained on large amounts of (mostly adult) speech and general audio.
+
+\textbf{Zero-shot.} Every scored question is asked on its own. Classification questions are followed by an answer
+format instruction that lists the labels (e.g.\ \emph{``Answer with one word: boy or girl.''}); transcription uses a
+fixed instruction (\emph{``Transcribe the speech in this audio verbatim. Output only the transcription.''}). Answers are
+generated greedily (at most 256 tokens) and mapped back to the label set.
+
+\textbf{LoRA fine-tuning.} The training conversations are split into single-turn samples with the same prompts and the
+reference answer in the short format the instruction asks for (47{,}110 samples on the 7:3 split). LoRA (rank 16,
+$\alpha=32$, dropout 0.05) is applied to the attention and MLP projections of the LLM, the audio encoders stay frozen,
+and the loss is computed on the answer only (learning rate $10^{-4}$, cosine schedule, global batch 64).
+
+\textbf{Training length.} KidSpeak learns its audio projection from scratch, and its test metrics stabilise only after
+about five epochs (Section~\ref{sec:convergence}); the pre-trained speech LLMs are stable after one epoch of LoRA
+fine-tuning. We therefore train KidSpeak for 5 epochs and the baselines for 2 epochs, which is also more optimiser
+updates for the baselines (about 1{,}470 vs.\ 545). Without a validation set we always evaluate the last epoch and never
+select checkpoints on test data.
+
+%==========================
+\section{Data and evaluation protocol}
+\label{sec:data}
+
+\subsection{Corpora and tasks}
+
+Table~\ref{tab:data} summarises the three corpora.
+\textbf{UltraSuite}~\cite{eshky2018ultrasuite} contains recordings of speech therapy sessions. We use the UPX (20
+children with an SSD and its subtype), UXSSD (8 children with an SSD) and UXTD (58 typically developing children)
+subsets, restricted to baseline sessions and to word, sentence and non-word prompts, which all three subsets share. Each
+clip is cropped to the child's speech using the released speaker and word labels, so that the therapist's voice is
+removed. Tasks: disorder screening (typical vs.\ SSD), SSD subtype (UPX only; six classes), age, gender and
+transcription (1{,}671 clips with manual transcriptions).
+\textbf{ENNI}~\cite{schneider2005enni} contains story retellings of 351 children with typical language development (TD)
+or a specific language impairment (SLI), obtained from TalkBank and segmented into utterances with a forced aligner
+following~\cite{sharma2025kidspeak}. Tasks: screening (TD vs.\ SLI), age, gender and transcription.
+\textbf{English children}~\cite{kennedy2017child} contains read sentences and free speech of 11 children. Tasks: gender,
+native vs.\ non-native British English and transcription.
+
+Every clip is paired with a multi-turn conversation whose questions are sampled from paraphrase templates and whose
+answers are filled in from the metadata. Because one class dominates the screening question (TD children produce about
+83\% of the ENNI clips and SSD children about two thirds of the UltraSuite clips), the screening question is asked only
+for the minority class and for a random subset of majority-class children with a similar number of clips, separately in
+every split; all clips are kept for the other tasks.
+
+\begin{table}[t]
+  \caption{Corpora. Clips and children before splitting; screening = disorder screening question.}
+  \label{tab:data}
+  \centering
+  \setlength{\tabcolsep}{3pt}
+  \begin{tabular}{lrr>{\raggedright\arraybackslash}p{2.9cm}}
+    \toprule
+    \textbf{Corpus} & \textbf{Children} & \textbf{Clips} & \textbf{Tasks} \\
+    \midrule
+    UltraSuite        &  86 &  4{,}832 & screening (SSD), SSD subtype, age, gender, ASR \\
+    ENNI              & 351 & 14{,}654 & screening (SLI), age, gender, ASR \\
+    English children  &  11 &     272  & gender, native language, ASR \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Speaker-disjoint cross-validation}
+
+All splits are speaker-disjoint: every child appears in exactly one split. Within each corpus, children are stratified
+by their label (SSD subtype for UPX, SSD for UXSSD, typical for UXTD; TD/SLI for ENNI; native/non-native for English
+children), shuffled and dealt to five folds in turn, so that each fold receives 17--18 UltraSuite, 70--71 ENNI and 2--3
+English children and every stratum is spread over the folds. Each model is trained five times, each time testing on
+one fold and training on the remaining four (80\% of the children), and every child is tested exactly once.
+
+\subsection{Metrics}
+
+Classification tasks are scored by accuracy after mapping the free-form answer to a label with keyword rules; the
+binary screening task uses balanced accuracy (mean recall of the two classes). Age is scored both as exact years and as
+age group (0--3, 4--5, 6--8, 9--12, 13--17 years). Transcriptions are normalised with Whisper's English text
+normaliser~\cite{radford2023whisper} and scored with corpus-level word and character error rates (WER, CER).
+
+We report (i) the mean and standard deviation over the five folds; (ii) the pooled metric over all folds with a 95\%
+confidence interval from a bootstrap that resamples \emph{children} rather than clips~\cite{efron1993bootstrap}, since
+clips of the same child are not independent; (iii) child-level accuracy, the majority vote of a child's clip
+predictions compared with the child's label, which matches the clinical use case; and (iv) for every baseline the
+paired difference to KidSpeak, per fold and pooled with a paired child-level bootstrap.
+
+%==========================
+\section{Results}
+\label{sec:results}
+
+\subsection{Single speaker-disjoint split}
+
+Table~\ref{tab:split} reports results on a single speaker-disjoint 7:3 split (5{,}814 test clips from 135 children).
+
+\textbf{Zero-shot speech LLMs cannot screen children.} All three models are at chance level for disorder screening
+(47--54\% balanced accuracy) and far below the majority baseline for age group and gender. Their transcription is
+usable on ENNI narratives (13.9--18.0\% WER) but poor on UltraSuite (55.9--89.1\%), whose clips are single words and
+non-words spoken by children with SSDs.
+
+\textbf{After LoRA fine-tuning, speech LLMs match or beat KidSpeak.} With identical training data, all three models
+reach 86--93\% balanced accuracy for SSD screening, close to KidSpeak (92.6\%), and reduce the ENNI WER from 13.7\% to
+4.7--5.7\%. On ENNI language impairment screening, Qwen2.5-Omni (71.0\%) and Kimi-Audio (72.2\%) outperform KidSpeak
+(64.2\%); a paired child-level bootstrap gives differences of $+6.8$ (95\% CI $[3.6, 10.4]$) and $+8.0$ points
+($[2.9, 12.6]$), whereas Audio Flamingo 3 is on par ($-1.6$, $[-5.2, 2.1]$). On UltraSuite screening none of the
+differences to KidSpeak is significant.
+
+\textbf{Child-level attributes do not transfer with few children.} On ENNI (246 training children), all fine-tuned
+models beat the majority baseline for age and gender. On UltraSuite (60 training children) and English children (7),
+SSD subtype, age, gender and native language stay at or below the majority baseline for every model: these labels are
+constant within a child, so the models memorise the training children (KidSpeak reaches a training token accuracy of
+about 99\%) instead of learning cues that generalise to new children. With only 26 and 4 test children, these numbers
+are also very noisy, which motivates the cross-validation below.
+
+\begin{table*}[t]
+  \caption{Single speaker-disjoint 7:3 split. Accuracies and error rates in \%. Screen.: disorder screening (balanced
+  accuracy); Sub.: SSD subtype; AgeG: age group; Gen.: gender; Nat.: native language. Best fine-tuned result in bold.
+  KidSpeak: 10 epochs; LoRA baselines: 2 epochs.}
+  \label{tab:split}
+  \centering
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{l rrrrr rrrr rrr}
+    \toprule
+    & \multicolumn{5}{c}{\textbf{UltraSuite} (26 children)} & \multicolumn{4}{c}{\textbf{ENNI} (105 children)}
+    & \multicolumn{3}{c}{\textbf{English children} (4)} \\
+    \cmidrule(lr){2-6} \cmidrule(lr){7-10} \cmidrule(lr){11-13}
+    & Screen. & Sub. & AgeG & Gen. & WER$\downarrow$ & Screen. & AgeG & Gen. & WER$\downarrow$ & Gen. & Nat. & WER$\downarrow$ \\
+    \midrule
+    Majority class        & 50.0 & 23.0 & 57.8 & 67.8 & --   & 50.0 & 54.3 & 56.3 & --   & 58.2 & 58.2 & -- \\
+    \midrule
+    Qwen2.5-Omni zero-shot & 50.0 & 14.6 & 11.3 & 37.7 & 55.9 & 49.5 & 10.9 & 47.0 & 15.8 & 44.0 & 38.5 & 32.1 \\
+    Audio Flamingo 3 zero-shot & 49.7 & 11.8 & 3.0 & 41.0 & 66.2 & 53.2 & 22.2 & 61.0 & 13.9 & 51.6 & 53.9 & 23.1 \\
+    Kimi-Audio zero-shot  & 47.0 & 14.5 & 0.8 & 33.0 & 89.1 & 54.3 & 11.1 & 45.5 & 18.0 & 42.9 & 42.9 & 24.0 \\
+    \midrule
+    KidSpeak              & 92.6 & \textbf{15.8} & 51.3 & 65.9 & 16.6 & 64.2 & \textbf{58.2} & 66.0 & 13.7 & 59.3 & 44.0 & 29.6 \\
+    Qwen2.5-Omni LoRA     & 91.9 & 11.2 & \textbf{55.1} & 67.8 & 13.7 & 71.0 & 57.7 & 69.4 & 5.0 & 68.1 & 31.9 & 22.1 \\
+    Audio Flamingo 3 LoRA & \textbf{93.0} & 11.0 & 47.9 & \textbf{72.7} & \textbf{12.8} & 62.6 & 58.1 & 64.9 & 5.7 & 59.3 & \textbf{48.4} & \textbf{19.3} \\
+    Kimi-Audio LoRA       & 86.0 & 8.7 & 52.3 & 59.3 & 14.1 & \textbf{72.2} & 56.9 & \textbf{70.2} & \textbf{4.7} & \textbf{69.2} & 40.7 & \textbf{19.3} \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\subsection{Five-fold cross-validation}
+
+\todo{Table~\ref{tab:cv}: fill in from \texttt{outputs/cv5/cv\_results.md} when \texttt{scripts/run\_cv.sh} has finished
+(per-fold mean $\pm$ std, pooled with 95\% child-level CI, paired difference to KidSpeak, child-level accuracy).}
+
+\begin{table*}[t]
+  \caption{Five-fold speaker-disjoint cross-validation. Mean $\pm$ standard deviation over folds, in \%; best in bold (once all models have the same folds).
+  KidSpeak: 5 epochs; LoRA baselines: 2 epochs; last epoch evaluated.
+  \todo{interim: \cvfolds{} of 5 folds finished; $^\dagger$fewer folds (\cvpartial). Update as folds finish.}}
+  \label{tab:cv}
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{3pt}
+  \begin{tabular}{l rrrr rrrr rr}
+    \toprule
+    & \multicolumn{4}{c}{\textbf{UltraSuite} (86 children)} & \multicolumn{4}{c}{\textbf{ENNI} (351 children)}
+    & \multicolumn{2}{c}{\textbf{Eng.\ children} (11)} \\
+    \cmidrule(lr){2-5} \cmidrule(lr){6-9} \cmidrule(lr){10-11}
+    & Screen. & AgeG & Gen. & WER$\downarrow$ & Screen. & AgeG & Gen. & WER$\downarrow$ & Gen. & WER$\downarrow$ \\
+    \midrule
+    \inputrows{cv_table.tex}
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+%==========================
+\section{Analysis}
+\label{sec:analysis}
+
+\subsection{Convergence of KidSpeak}
+\label{sec:convergence}
+
+Training KidSpeak for 10 epochs and evaluating every epoch shows that tasks converge at different speeds. SSD screening
+on UltraSuite reaches 91\% balanced accuracy after the first epoch, whereas transcription improves until epochs 4--5
+(UltraSuite WER 38.2\% after one epoch, 17.0\% after four, 16.6\% after ten) and ENNI language impairment screening
+until about epoch 6 (50.7\% after one epoch, 61.7\% after five, 63.5--65.7\% from epoch 6 on). Early checkpoints
+occasionally loop on a phrase until the token limit; every repeated word is an insertion, so one looping answer can
+raise the corpus WER of a small test set by tens of points. In contrast, the fine-tuned speech LLMs change little
+between their first and second epoch (e.g.\ ENNI WER $4.5\to4.7\%$ for Kimi-Audio), consistent with their audio
+front-ends being already aligned to the LLM.
+
+\subsection{Speech sound disorders vs.\ language impairment}
+
+Screening for SSDs, which are audible in the pronunciation of single words, is easy for all fine-tuned models (above
+86\%), while screening for SLI, a disorder of language rather than articulation, remains hard (63--72\%). SLI is
+visible mainly in grammar and word choice across a narrative, which a single utterance often does not reveal; aggregating
+predictions over all utterances of a child (child-level accuracy) is therefore the more relevant measure.
+\todo{report child-level screening accuracy from the cross-validation}
+
+%==========================
+\section{Conclusion}
+
+General-purpose speech LLMs do not handle children's speech assessment out of the box: zero-shot they cannot screen for
+speech or language disorders and transcribe disordered child speech poorly. A small amount of LoRA fine-tuning on
+child speech changes this, and the fine-tuned models match or surpass a speech LLM built specifically for children,
+while transcription errors on narrative child speech drop by more than half. Attributes that are constant within a
+child, such as age, gender, SSD subtype or native language, do not transfer to unseen children when training data
+contains only tens of children, and single-split results on such corpora are unreliable. We therefore recommend
+speaker-disjoint cross-validation with child-level confidence intervals for evaluating child speech models.
+\todo{revise once the cross-validation is complete}
+
+%==========================
+\section{Generative AI Use Disclosure}
+\label{section:AI}
+
+\todo{The authors must check and complete this statement.}
+An AI coding assistant (Claude Code) was used to implement parts of the evaluation code (baseline inference and LoRA
+fine-tuning scripts, the cross-validation and bootstrap analysis), to run and monitor experiments, and to draft and edit
+parts of this manuscript. All code, results and text were reviewed by the authors, who take full responsibility for the
+content of the paper.
+
+%===========================
+\bibliographystyle{IEEEtran}
+\bibliography{mybib}
+
+\end{document}

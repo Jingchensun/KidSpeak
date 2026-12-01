@@ -1,7 +1,9 @@
 """Build the KidSpeak instruction-tuning JSON files from the raw corpora.
 
 Every corpus is split 7:3 into train / test at the speaker level (stratified by label), so every child
-appears in exactly one split.
+appears in exactly one split. With --num_folds K, every corpus is instead split into K speaker-disjoint folds
+(stratified by the same labels) and one train / test pair is written per fold: fold k is the test set and the
+other K-1 folds are the training set, so every child is tested exactly once.
 
 Expected layout under --data_root (audio_name paths in the JSON are relative to it):
 
@@ -20,10 +22,15 @@ Expected layout under --data_root (audio_name paths in the JSON are relative to 
         └── english_words_sentences/<spk>/**/studio_mic/sentences/*.wav
 
 Outputs (in --output_dir): {ultrasuite,enni,english_children}_{train,test}.json,
-merged_{train,test}.json and split_stats.json.
+merged_{train,test}.json and split_stats.json. With --num_folds K, the same files are written to
+--output_dir/fold_<k>/ for k = 0 .. K-1, and every sample keeps a "speaker" field (for child-level analysis).
+
+    python data_prep/build_dataset.py --data_root dataset --output_dir dataset/json
+    python data_prep/build_dataset.py --data_root dataset --output_dir dataset/json_cv5 --num_folds 5
 """
 import argparse
 import ast
+import copy
 import json
 import os
 import random
@@ -85,11 +92,40 @@ def speaker_split(speaker_label, seed, test_ratio=0.3):
     return assignment
 
 
-def group(samples, assignment):
+def speaker_folds(speaker_label, seed, num_folds):
+    """Stratified speaker-level K-fold assignment: speaker -> fold index.
+
+    Within each stratum the speakers are shuffled and dealt to the folds in turn. The dealing continues across
+    strata (instead of restarting at fold 0), so the folds differ by at most one speaker in total and small strata
+    are spread over different folds.
+    """
+    rng = random.Random(seed)
+    by_label = defaultdict(list)
+    for spk, label in sorted(speaker_label.items()):
+        by_label[label].append(spk)
+    fold, i = {}, 0
+    for label in sorted(by_label):
+        spks = by_label[label]
+        rng.shuffle(spks)
+        for spk in spks:
+            fold[spk] = i % num_folds
+            i += 1
+    return fold
+
+
+def group(samples, assignment, keep_speaker=False):
     splits = {s: [] for s in SPLITS}
     for sample in samples:
-        splits[assignment[sample.pop('speaker')]].append(sample)
+        spk = sample['speaker'] if keep_speaker else sample.pop('speaker')
+        splits[assignment[spk]].append(sample)
     return splits
+
+
+def split_corpus(samples, strata, is_majority, assignment, seed, keep_speaker=False):
+    """Balance the binary disorder question within each split (if `is_majority` is given) and group by split."""
+    if is_majority is not None:
+        balance_binary_question(samples, assignment, is_majority, seed)
+    return group(samples, assignment, keep_speaker)
 
 
 def balance_binary_question(samples, assignment, is_majority, seed):
@@ -154,7 +190,7 @@ def crop(src, segments, dst):
     sf.write(dst, np.concatenate(pieces), sr)
 
 
-def build_ultrasuite(data_root, seed):
+def build_ultrasuite(data_root):
     """Clips are restricted to word / sentence / non-word prompts and cropped to the child's speech.
 
     Child segments come from (in order of preference) the manually revised word labels (UXSSD), the manually
@@ -209,7 +245,8 @@ def build_ultrasuite(data_root, seed):
                             transcription = clean_uxtd_transcription(f.read().strip())
 
                     child_wav = os.path.join(root, 'child_only', os.path.relpath(wav, root))
-                    crop(wav, segments, child_wav)
+                    if not os.path.exists(child_wav):  # cropping is deterministic: reuse earlier crops
+                        crop(wav, segments, child_wav)
 
                     conv = []
                     if transcription:
@@ -223,14 +260,12 @@ def build_ultrasuite(data_root, seed):
                                     'speaker': speaker})
     print(f'  ultrasuite: kept {len(samples)} clips, dropped {dict(dropped)}')
     # strata: UPX by SSD subtype, UXSSD as one group, UXTD as one group
-    assignment = speaker_split(strata, seed)
     # SSD children (UPX + UXSSD) produce ~2/3 of the clips: balance the disorder question against UXTD
-    balance_binary_question(samples, assignment, {spk: lab != 'typical' for spk, lab in strata.items()}, seed)
-    return group(samples, assignment), assignment
+    return samples, strata, {spk: lab != 'typical' for spk, lab in strata.items()}
 
 
 # ------------------------- TalkBank ENNI (TD vs. SLI) -------------------------
-def build_enni(data_root, seed):
+def build_enni(data_root):
     root = os.path.join(data_root, 'KIDS/talkbank_dataset/v1.3/official_v1.3')
     meta = pd.read_csv(os.path.join(root, 'talkbank_childes.csv'))
     meta['id_index'] = meta['audio_file'].apply(lambda x: os.path.splitext(os.path.basename(x))[0])
@@ -263,15 +298,12 @@ def build_enni(data_root, seed):
                 conv += qa('binary_q', random.choice(P['binary_yes']))
             samples.append({'audio_name': os.path.relpath(mp3, data_root), 'conversation': conv,
                             'speaker': folder_id})
-    assignment = speaker_split(strata, seed)
-
     # TD children produce ~83% of the clips: balance the disorder question against SLI
-    balance_binary_question(samples, assignment, {spk: lab == 'TD' for spk, lab in strata.items()}, seed)
-    return group(samples, assignment), assignment
+    return samples, strata, {spk: lab == 'TD' for spk, lab in strata.items()}
 
 
 # ------------------------- English children (native / non-native) -------------------------
-def build_english_children(data_root, seed):
+def build_english_children(data_root):
     root = os.path.join(data_root, 'KIDS/english_children')
     sources = [('english_free_speech/files_cut_by_sentences', False),
                ('english_words_sentences', True)]  # only studio_mic/sentences for the second one
@@ -300,8 +332,32 @@ def build_english_children(data_root, seed):
                 conv += qa('gender_q', gender)
                 samples.append({'audio_name': os.path.relpath(wav, data_root), 'conversation': conv,
                                 'speaker': speaker})
-    assignment = speaker_split(strata, seed)
-    return group(samples, assignment), assignment
+    return samples, strata, None
+
+
+def write_splits(output_dir, corpora, assignments, seed, keep_speaker):
+    """corpora: name -> (samples, strata, is_majority); assignments: name -> speaker -> split."""
+    os.makedirs(output_dir, exist_ok=True)
+    merged = {s: [] for s in SPLITS}
+    stats = {}
+    for name, (samples, strata, is_majority) in corpora.items():
+        assignment = assignments[name]
+        splits = split_corpus(copy.deepcopy(samples), strata, is_majority, assignment, seed, keep_speaker)
+        stats[name] = {}
+        for s in SPLITS:
+            with open(os.path.join(output_dir, f'{name}_{s}.json'), 'w', encoding='utf-8') as f:
+                json.dump(splits[s], f, ensure_ascii=False, indent=2)
+            merged[s] += splits[s]
+            speakers = sorted(k for k, v in assignment.items() if v == s)
+            stats[name][s] = {'samples': len(splits[s]), 'speakers': len(speakers), 'speaker_ids': speakers}
+        print(f'  {name}: ' + ', '.join(f"{s}={stats[name][s]['samples']} ({stats[name][s]['speakers']} spk)"
+                                        for s in SPLITS))
+    for s in SPLITS:
+        with open(os.path.join(output_dir, f'merged_{s}.json'), 'w', encoding='utf-8') as f:
+            json.dump(merged[s], f, ensure_ascii=False, indent=2)
+    with open(os.path.join(output_dir, 'split_stats.json'), 'w') as f:
+        json.dump(stats, f, indent=2)
+    print('  merged: ' + ', '.join(f'{s}={len(v)}' for s, v in merged.items()))
 
 
 def main():
@@ -309,31 +365,25 @@ def main():
     parser.add_argument('--data_root', type=str, default='dataset', help='directory that contains KIDS/')
     parser.add_argument('--output_dir', type=str, default='dataset/json')
     parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--num_folds', type=int, default=0,
+                        help='0: one 7:3 train / test split; K > 1: K speaker-disjoint folds in <output_dir>/fold_<k>/')
     args = parser.parse_args()
     random.seed(args.seed)
-    os.makedirs(args.output_dir, exist_ok=True)
 
+    # the samples (and their randomly sampled question wordings) are built once and shared by all folds
     builders = {'ultrasuite': build_ultrasuite, 'enni': build_enni, 'english_children': build_english_children}
-    merged = {s: [] for s in SPLITS}
-    stats = {}
-    for name, build in builders.items():
-        splits, assignment = build(args.data_root, args.seed)
-        stats[name] = {}
-        for s in SPLITS:
-            with open(os.path.join(args.output_dir, f'{name}_{s}.json'), 'w', encoding='utf-8') as f:
-                json.dump(splits[s], f, ensure_ascii=False, indent=2)
-            merged[s] += splits[s]
-            speakers = sorted(k for k, v in assignment.items() if v == s)
-            stats[name][s] = {'samples': len(splits[s]), 'speakers': len(speakers), 'speaker_ids': speakers}
-        print(f'{name}: ' + ', '.join(f"{s}={stats[name][s]['samples']} ({stats[name][s]['speakers']} spk)"
-                                      for s in SPLITS))
+    corpora = {name: build(args.data_root) for name, build in builders.items()}
 
-    for s in SPLITS:
-        with open(os.path.join(args.output_dir, f'merged_{s}.json'), 'w', encoding='utf-8') as f:
-            json.dump(merged[s], f, ensure_ascii=False, indent=2)
-    with open(os.path.join(args.output_dir, 'split_stats.json'), 'w') as f:
-        json.dump(stats, f, indent=2)
-    print('merged: ' + ', '.join(f'{s}={len(v)}' for s, v in merged.items()))
+    if args.num_folds <= 1:
+        assignments = {name: speaker_split(strata, args.seed) for name, (_, strata, _) in corpora.items()}
+        write_splits(args.output_dir, corpora, assignments, args.seed, keep_speaker=False)
+        return
+    folds = {name: speaker_folds(strata, args.seed, args.num_folds) for name, (_, strata, _) in corpora.items()}
+    for k in range(args.num_folds):
+        print(f'fold {k}:')
+        assignments = {name: {spk: 'test' if f == k else 'train' for spk, f in fold.items()}
+                       for name, fold in folds.items()}
+        write_splits(os.path.join(args.output_dir, f'fold_{k}'), corpora, assignments, args.seed, keep_speaker=True)
 
 
 if __name__ == '__main__':
